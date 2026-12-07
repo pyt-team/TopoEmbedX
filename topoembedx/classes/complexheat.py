@@ -5,11 +5,15 @@ from typing import Literal
 
 import numpy as np
 import toponetx as tnx
+from scipy.linalg import eigh
 from scipy.sparse import csr_matrix, diags
-from scipy.sparse.linalg import eigsh
+from scipy.sparse.linalg import ArpackNoConvergence, eigsh
 from sklearn.decomposition import TruncatedSVD
 
 from topoembedx.neighborhood import neighborhood_from_complex
+
+_DENSE_EIGENSOLVER_NODE_LIMIT = 200
+"""Maximum neighborhood size for which the dense eigensolver is used directly."""
 
 
 class ComplexHeat:
@@ -26,7 +30,8 @@ class ComplexHeat:
         If None, a rank is chosen automatically from the requested embedding
         dimension.
     seed : int, default=42
-        Random seed value used for dimensionality reduction.
+        Random seed value used for dimensionality reduction and for deriving
+        the deterministic starting vector of the spectral solver.
     """
 
     A: csr_matrix
@@ -118,6 +123,85 @@ class ComplexHeat:
         """
         return np.ones((1, len(self.diffusion_times)), dtype=np.float64)
 
+    def _starting_vector(self, number_of_nodes: int) -> np.ndarray:
+        """Build the deterministic starting vector for the sparse eigensolver.
+
+        Parameters
+        ----------
+        number_of_nodes : int
+            Number of cells represented in the neighborhood graph.
+
+        Returns
+        -------
+        numpy.ndarray
+            Starting vector derived from the model seed.
+        """
+        rng = np.random.default_rng(self.seed)
+        return rng.standard_normal(number_of_nodes)
+
+    @staticmethod
+    def _dense_smallest_eigenpairs(
+        laplacian: csr_matrix, rank: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute the smallest eigenpairs with a dense symmetric solver.
+
+        Parameters
+        ----------
+        laplacian : scipy.sparse.csr_matrix
+            Sparse normalized Laplacian matrix of the neighborhood graph.
+        rank : int
+            Number of eigenpairs to return.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            The `rank` smallest eigenvalues and their eigenvectors, in
+            ascending eigenvalue order.
+        """
+        eigenvalues, eigenvectors = eigh(laplacian.toarray())
+        return eigenvalues[:rank], eigenvectors[:, :rank]
+
+    def _smallest_eigenpairs(
+        self, laplacian: csr_matrix, rank: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute the `rank` smallest eigenpairs of a symmetric matrix.
+
+        Small neighborhoods are handled with a dense symmetric eigensolver.
+        Larger neighborhoods use ARPACK with a starting vector derived from
+        the model seed, falling back to the dense solver when ARPACK does
+        not converge (for example, on the degenerate spectra produced by
+        neighborhoods with isolated cells).
+
+        Parameters
+        ----------
+        laplacian : scipy.sparse.csr_matrix
+            Sparse normalized Laplacian matrix of the neighborhood graph.
+        rank : int
+            Number of eigenpairs to return.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            The `rank` smallest eigenvalues and their eigenvectors, in
+            ascending eigenvalue order.
+        """
+        number_of_nodes = laplacian.shape[0]
+        if number_of_nodes <= _DENSE_EIGENSOLVER_NODE_LIMIT:
+            return self._dense_smallest_eigenpairs(laplacian, rank)
+
+        try:
+            eigenvalues, eigenvectors = eigsh(
+                laplacian,
+                k=rank,
+                which="SM",
+                v0=self._starting_vector(number_of_nodes),
+            )
+        except ArpackNoConvergence:
+            return self._dense_smallest_eigenpairs(laplacian, rank)
+
+        order = np.argsort(eigenvalues)
+        return eigenvalues[order], eigenvectors[:, order]
+
     def _approximate_heat_signatures(self, laplacian: csr_matrix) -> np.ndarray:
         """Compute compact heat signatures from a truncated spectral basis.
 
@@ -136,10 +220,7 @@ class ComplexHeat:
             return self._single_node_signatures()
 
         rank = self._resolved_approximation_rank(number_of_nodes)
-        eigenvalues, eigenvectors = eigsh(laplacian, k=rank, which="SM")
-        order = np.argsort(eigenvalues)
-        eigenvalues = eigenvalues[order]
-        eigenvectors = eigenvectors[:, order]
+        eigenvalues, eigenvectors = self._smallest_eigenpairs(laplacian, rank)
         features = []
 
         for time in self.diffusion_times:
